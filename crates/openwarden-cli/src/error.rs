@@ -27,6 +27,9 @@ pub enum CliError {
     BadPassword,
     #[error("{0}")]
     Usage(&'static str),
+    /// The value exists, but nothing of it may be printed.
+    #[error("--redact withholds {0}")]
+    Redacted(&'static str),
     #[error("not found")]
     NotFound,
     #[error("more than one result was found: {}", .0.join(", "))]
@@ -91,6 +94,7 @@ impl Coded for CliError {
             Self::BadSession => "bad_session",
             Self::BadPassword => "bad_password",
             Self::Usage(_) => "usage",
+            Self::Redacted(_) => "redacted",
             Self::NotFound => "not_found",
             Self::Ambiguous(_) => "ambiguous",
             Self::Unsupported(_) => "unsupported",

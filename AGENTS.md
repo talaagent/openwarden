@@ -45,9 +45,9 @@ The MSRV is the workspace `rust-version` (1.88); CI checks and tests on it.
 - `crates/openwarden-cli`: the `ow` binary (bpaf-kit). `src/main.rs` has the
   command line; `src/state.rs` the state directory and the sealed keys,
   tokens and cache; `src/commands/` the commands; `src/items.rs` the `bw`
-  item JSON. It refuses secrets on argv. `tests/cli.rs` runs the binary
-  against wiremock and checks that nothing in the state directory is
-  plaintext.
+  item JSON; `src/redact.rs` what `--redact` leaves of a URI. It refuses
+  secrets on argv. `tests/cli.rs` runs the binary against wiremock and
+  checks that nothing in the state directory is plaintext.
 - `scripts/bench/`: hyperfine benchmarks of `ow` against `bw`, on a
   throwaway Vaultwarden in Docker (loopback only).
 

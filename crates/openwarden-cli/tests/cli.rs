@@ -12,6 +12,7 @@
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
+use openwarden::{EncString, SymmetricKey};
 use serde_json::{Value, json};
 use wiremock::matchers::{body_string_contains, header, method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
@@ -75,6 +76,11 @@ fn sync_json(kat: &Value) -> Value {
 /// A mock server with the account, and `sync_calls` expected `/api/sync`
 /// calls.
 async fn server(kat: &Value, sync_calls: u64) -> MockServer {
+    server_with(kat, sync_calls, sync_json(kat)).await
+}
+
+/// [`server`], with its own sync response.
+async fn server_with(kat: &Value, sync_calls: u64, sync: Value) -> MockServer {
     let server = MockServer::start().await;
     // Argon2id: the fixture's PBKDF2 count is below the default policy.
     Mock::given(method("POST"))
@@ -104,7 +110,7 @@ async fn server(kat: &Value, sync_calls: u64) -> MockServer {
     Mock::given(method("GET"))
         .and(path("/api/sync"))
         .and(header("Authorization", format!("Bearer {ACCESS}").as_str()))
-        .respond_with(ResponseTemplate::new(200).set_body_json(sync_json(kat)))
+        .respond_with(ResponseTemplate::new(200).set_body_json(sync))
         .expect(sync_calls)
         .mount(&server)
         .await;
@@ -580,4 +586,553 @@ async fn enforced_grant_target_refuses_overrides_and_outside_edits_without_http(
             .any(|r| r.url.path().starts_with("/api/ciphers"))
     );
     let _ = std::fs::remove_dir_all(dir);
+}
+
+/// The item with a value in every field `ow` can print.
+const FULL_ID: &str = "99999999-9999-4999-8999-999999999999";
+const PAST: &str = "2025-01-02T03:04:05.000Z";
+const ATTACHMENT_URL: &str = "https://files.example.com/a/b?token=attachment-link-token";
+
+/// Login URIs, with what `--redact` prints for each.
+const URIS: [(&str, Option<&str>); 9] = [
+    ("otpauth://totp/Example:alice?secret=JBSWY3DPEHPK3PXP", None),
+    (
+        "https://uri-user:uri-pass@example.com:8443/app?token=uri-token#uri-fragment",
+        Some("https://example.com:8443"),
+    ),
+    (
+        "https://example.com/uri-path?token=uri-token",
+        Some("https://example.com"),
+    ),
+    (
+        "https://example.com/callback#uri-fragment",
+        Some("https://example.com"),
+    ),
+    ("bare.example.com", None),
+    (r"^https://.*\.example\.com/uri-regex$", None),
+    ("uri unparsable text", None),
+    ("androidapp://com.example.uri-app", None),
+    ("data:text/plain,uri-data", None),
+];
+
+/// The id of the login that has only `URIS[index]`.
+fn uri_id(index: usize) -> String {
+    format!("aaaaaaaa-aaaa-4aaa-8aaa-{index:012}")
+}
+
+fn attachment_key() -> SymmetricKey {
+    SymmetricKey::from_bytes(&[7; 64]).unwrap()
+}
+
+/// The full item (login, card, identity and SSH key in one, so one item has
+/// every field), one login for each of [`URIS`], and one with no URI.
+fn full_sync(kat: &Value) -> Value {
+    let user_key = user_key(kat);
+    let enc = |text: &str| {
+        EncString::encrypt(&user_key, text.as_bytes())
+            .unwrap()
+            .to_string()
+    };
+    let wrapped_key = EncString::encrypt(&user_key, attachment_key().to_bytes().as_ref())
+        .unwrap()
+        .to_string();
+    let uris: Vec<Value> = URIS
+        .iter()
+        .map(|(uri, _)| json!({ "uri": enc(uri), "match": 4 }))
+        .collect();
+    let mut ciphers = vec![json!({
+        "id": FULL_ID, "organizationId": null, "folderId": FOLDER, "type": 1,
+        "name": enc("Full item"), "notes": enc("secret-notes"), "favorite": true, "reprompt": 1,
+        "login": {
+            "username": enc("alice"), "password": enc("secret-password"),
+            "totp": enc("secret-totp"), "uris": uris, "passwordRevisionDate": PAST,
+            "fido2Credentials": [{
+                "credentialId": enc("secret-passkey-id"), "keyValue": enc("secret-passkey"),
+                "rpId": enc("example.com"), "userName": enc("alice"),
+            }],
+        },
+        "secureNote": { "type": 0 },
+        "card": { "number": enc("secret-card-number"), "code": enc("secret-card-code") },
+        "identity": { "ssn": enc("secret-ssn"), "firstName": enc("secret-first-name") },
+        "sshKey": {
+            "privateKey": enc("secret-ssh-private"), "publicKey": enc("secret-ssh-public"),
+            "keyFingerprint": enc("secret-ssh-fingerprint"),
+        },
+        "fields": [
+            { "name": enc("Text field"), "value": enc("secret-field-text"), "type": 0 },
+            { "name": enc("Hidden field"), "value": enc("secret-field-hidden"), "type": 1 },
+        ],
+        "passwordHistory": [{ "password": enc("secret-old-password"), "lastUsedDate": PAST }],
+        "attachments": [{
+            "id": "attachment-1", "fileName": enc("recovery.txt"), "key": wrapped_key,
+            "size": "42", "url": ATTACHMENT_URL,
+        }],
+        "collectionIds": [], "creationDate": PAST, "revisionDate": REV, "deletedDate": null,
+    })];
+    let login = |id: String, uris: Value| {
+        json!({
+            "id": id, "organizationId": null, "type": 1, "name": enc("One URI"),
+            "login": { "uris": uris }, "revisionDate": REV,
+        })
+    };
+    for (index, (uri, _)) in URIS.iter().enumerate() {
+        ciphers.push(login(uri_id(index), json!([{ "uri": enc(uri) }])));
+    }
+    ciphers.push(login(uri_id(URIS.len()), json!([])));
+    sync_with(kat, &ciphers)
+}
+
+/// The full item as `ow` prints it with no `--redact`.
+fn full_item() -> Value {
+    use base64::Engine as _;
+    let key = base64::engine::general_purpose::STANDARD.encode(attachment_key().to_bytes());
+    let uris: Vec<Value> = URIS
+        .iter()
+        .map(|(uri, _)| json!({ "match": 4, "uri": uri }))
+        .collect();
+    json!({
+        "attachments": [{
+            "id": "attachment-1", "fileName": "recovery.txt", "key": key, "size": "42",
+            "url": ATTACHMENT_URL,
+        }],
+        "passwordHistory": [{ "lastUsedDate": PAST, "password": "secret-old-password" }],
+        "revisionDate": REV, "creationDate": PAST, "deletedDate": null, "object": "item",
+        "id": FULL_ID, "organizationId": null, "folderId": FOLDER, "type": 1, "reprompt": 1,
+        "name": "Full item", "notes": "secret-notes", "favorite": true,
+        "login": {
+            "fido2Credentials": [], "uris": uris, "username": "alice",
+            "password": "secret-password", "totp": "secret-totp", "passwordRevisionDate": PAST,
+        },
+        "secureNote": { "type": 0 },
+        "card": { "number": "secret-card-number", "code": "secret-card-code" },
+        "identity": { "ssn": "secret-ssn", "firstName": "secret-first-name" },
+        "sshKey": {
+            "privateKey": "secret-ssh-private", "publicKey": "secret-ssh-public",
+            "keyFingerprint": "secret-ssh-fingerprint",
+        },
+        "fields": [
+            { "name": "Text field", "value": "secret-field-text", "type": 0, "linkedId": null },
+            { "name": "Hidden field", "value": "secret-field-hidden", "type": 1, "linkedId": null },
+        ],
+        "collectionIds": [],
+    })
+}
+
+/// The full item as `ow` prints it with `--redact`.
+fn full_item_redacted() -> Value {
+    let uris: Vec<Value> = URIS
+        .iter()
+        .map(|(_, printed)| json!({ "match": 4, "uri": printed }))
+        .collect();
+    json!({
+        "attachments": [{
+            "id": "attachment-1", "fileName": "recovery.txt", "key": null, "size": "42",
+            "url": null,
+        }],
+        "passwordHistory": null,
+        "revisionDate": REV, "creationDate": PAST, "deletedDate": null, "object": "item",
+        "id": FULL_ID, "organizationId": null, "folderId": FOLDER, "type": 1, "reprompt": 1,
+        "name": "Full item", "notes": null, "favorite": true,
+        "login": {
+            "fido2Credentials": [], "uris": uris, "username": "alice",
+            "password": null, "totp": null, "passwordRevisionDate": PAST,
+        },
+        "secureNote": { "type": 0 },
+        "card": { "number": null, "code": null },
+        "identity": { "ssn": null, "firstName": null },
+        "sshKey": { "privateKey": null, "publicKey": null, "keyFingerprint": null },
+        "fields": [
+            { "name": "Text field", "value": null, "type": 0, "linkedId": null },
+            { "name": "Hidden field", "value": null, "type": 1, "linkedId": null },
+        ],
+        "collectionIds": [],
+    })
+}
+
+/// `ow` with `OW_REDACT=1`.
+fn ow_redacted(dir: &Path, session: &str, args: &[&str]) -> Output {
+    ow_cmd(dir)
+        .args(args)
+        .env("BW_SESSION", session)
+        .env("OW_REDACT", "1")
+        .stdin(std::process::Stdio::null())
+        .output()
+        .unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn redact_drops_every_secret_and_cuts_uris() {
+    let kat = kat();
+    let server = server_with(&kat, 1, full_sync(&kat)).await;
+    let dir = app_dir("redact");
+    let key = login(&dir, &server);
+
+    let got = ok(&ow_redacted(&dir, &key, &["get", "item", FULL_ID]));
+    let listed = ok(&ow_redacted(&dir, &key, &["list", "items"]));
+    let attachment_key = full_item()["attachments"][0]["key"].clone();
+    for text in [&got, &listed] {
+        for secret in [
+            "secret-",
+            "link-token",
+            "uri-user",
+            "uri-pass",
+            "uri-token",
+            "uri-fragment",
+            "uri-regex",
+            "uri-path",
+            "uri-app",
+            "bare.example",
+            "uri-data",
+            "uri unparsable",
+            "otpauth",
+            "JBSWY3DPEHPK3PXP",
+            attachment_key.as_str().unwrap(),
+        ] {
+            assert!(!text.contains(secret), "{secret} is in {text}");
+        }
+    }
+    let got: Value = serde_json::from_str(&got).unwrap();
+    assert_eq!(got, full_item_redacted());
+    let listed: Value = serde_json::from_str(&listed).unwrap();
+    assert_eq!(listed[0], full_item_redacted());
+
+    for (index, (uri, printed)) in URIS.iter().enumerate() {
+        assert_eq!(
+            listed[index + 1]["login"]["uris"][0]["uri"],
+            json!(printed),
+            "{uri}"
+        );
+        let out = ow_redacted(&dir, &key, &["get", "uri", &uri_id(index)]);
+        if let Some(printed) = printed {
+            assert_eq!(ok(&out), *printed, "{uri}");
+        } else {
+            assert_eq!(out.status.code(), Some(1), "{uri}");
+            assert_eq!(out.stdout, b"", "{uri}");
+            let err = String::from_utf8_lossy(&out.stderr);
+            assert!(err.contains("--redact withholds the item's URIs"), "{err}");
+            assert!(!err.contains(uri), "{err}");
+        }
+    }
+    // The first URI that isn't withheld, when an earlier one is.
+    assert_eq!(
+        ok(&ow_redacted(&dir, &key, &["get", "uri", FULL_ID])),
+        URIS[1].1.unwrap()
+    );
+    // No URI at all is still "not found".
+    let out = ow_redacted(&dir, &key, &["get", "uri", &uri_id(URIS.len())]);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("not found"));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn output_without_redact_is_as_stored() {
+    let kat = kat();
+    let server = server_with(&kat, 1, full_sync(&kat)).await;
+    let dir = app_dir("no-redact");
+    let key = login(&dir, &server);
+    let session = Some(key.as_str());
+    assert_eq!(
+        json_out(&ow(&dir, session, &["get", "item", FULL_ID])),
+        full_item()
+    );
+    assert_eq!(
+        json_out(&ow(&dir, session, &["list", "items"]))[0],
+        full_item()
+    );
+    for (index, (uri, _)) in URIS.iter().enumerate() {
+        assert_eq!(
+            ok(&ow(&dir, session, &["get", "uri", &uri_id(index)])),
+            *uri
+        );
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The synthetic user key of the fixtures.
+fn user_key(kat: &Value) -> SymmetricKey {
+    let bytes: Vec<u8> = kat_str(kat, "user_key")
+        .as_bytes()
+        .chunks(2)
+        .map(|pair| u8::from_str_radix(core::str::from_utf8(pair).unwrap(), 16).unwrap())
+        .collect();
+    SymmetricKey::from_bytes(&bytes).unwrap()
+}
+
+fn sync_with(kat: &Value, ciphers: &[Value]) -> Value {
+    json!({
+        "object": "sync",
+        "profile": { "id": USER_ID, "email": kat_str(kat, "email"), "key": kat_str(kat, "protected_key_argon2id") },
+        "folders": [],
+        "ciphers": ciphers,
+    })
+}
+
+/// Item types: login, secure note, card, identity, SSH key, and one `ow`
+/// doesn't know.
+const TYPES: [u8; 6] = [1, 2, 3, 4, 5, 99];
+
+fn type_id(kind: u8) -> String {
+    format!("bbbbbbbb-bbbb-4bbb-8bbb-{kind:012}")
+}
+
+/// An item of type `kind` with a `marker-<type>-<field>` in every secret
+/// field, and the markers that `ow` prints without `--redact`.
+fn marked_item(key: &SymmetricKey, kind: u8) -> (Value, Vec<String>) {
+    let encrypt = |text: &str| {
+        EncString::encrypt(key, text.as_bytes())
+            .unwrap()
+            .to_string()
+    };
+    let mut printed = Vec::new();
+    let mut plain = |field: &str| {
+        let marker = format!("marker-{kind}-{field}");
+        printed.push(marker.clone());
+        marker
+    };
+    let link = format!(
+        "https://files.example.com/{}?token={}",
+        plain("link-path"),
+        plain("link-token")
+    );
+    let mut secret = |field: &str| encrypt(&plain(field));
+    let mut item = json!({
+        "id": type_id(kind), "organizationId": null, "type": kind,
+        "name": encrypt(&format!("Item {kind}")), "notes": secret("notes"),
+        "fields": [
+            { "name": encrypt("Text"), "value": secret("field-text"), "type": 0 },
+            { "name": encrypt("Hidden"), "value": secret("field-hidden"), "type": 1 },
+            { "name": encrypt("Boolean"), "value": secret("field-boolean"), "type": 2 },
+        ],
+        "passwordHistory": [{ "password": secret("history"), "lastUsedDate": PAST }],
+        "attachments": [{
+            "id": "attachment-1", "fileName": encrypt("file.txt"), "size": "42", "url": link,
+            "key": EncString::encrypt(key, attachment_key().to_bytes().as_ref()).unwrap().to_string(),
+        }],
+        "revisionDate": REV,
+    });
+    let mut section = |names: &[&str]| -> Value {
+        names
+            .iter()
+            .map(|name| ((*name).to_owned(), json!(secret(name))))
+            .collect::<serde_json::Map<_, _>>()
+            .into()
+    };
+    match kind {
+        1 => {
+            let mut login = section(&["password", "totp"]);
+            login["username"] = json!(encrypt("alice"));
+            let web = format!(
+                "https://{}:{}@example.com/{}?token={}#{}",
+                plain("uri-user"),
+                plain("uri-pass"),
+                plain("uri-path"),
+                plain("uri-query"),
+                plain("uri-fragment")
+            );
+            let other = format!("otpauth://totp/Example?secret={}", plain("uri-otpauth"));
+            let regex = format!("^https://.*/{}$", plain("uri-regex"));
+            login["uris"] = json!([
+                { "uri": encrypt(&other), "match": null },
+                { "uri": encrypt(&regex), "match": 4 },
+                { "uri": encrypt(&web), "match": 0 },
+            ]);
+            // Never printed, so not in `printed`.
+            login["fido2Credentials"] = json!([{
+                "credentialId": encrypt("marker-1-passkey-id"),
+                "keyValue": encrypt("marker-1-passkey"),
+            }]);
+            item["login"] = login;
+        }
+        2 => item["secureNote"] = json!({ "type": 0 }),
+        3 => {
+            item["card"] = section(&[
+                "cardholderName",
+                "brand",
+                "number",
+                "expMonth",
+                "expYear",
+                "code",
+            ]);
+        }
+        4 => {
+            item["identity"] = section(&[
+                "title",
+                "firstName",
+                "middleName",
+                "lastName",
+                "address1",
+                "address2",
+                "address3",
+                "city",
+                "state",
+                "postalCode",
+                "country",
+                "company",
+                "email",
+                "phone",
+                "ssn",
+                "username",
+                "passportNumber",
+                "licenseNumber",
+            ]);
+        }
+        5 => item["sshKey"] = section(&["privateKey", "publicKey", "keyFingerprint"]),
+        // Never printed either.
+        _ => item["unknown"] = json!({ "value": "marker-99-unknown" }),
+    }
+    (item, printed)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn redact_prints_no_secret_of_any_item_type() {
+    use base64::Engine as _;
+    let kat = kat();
+    let user = user_key(&kat);
+    let (items, printed): (Vec<Value>, Vec<Vec<String>>) =
+        TYPES.iter().map(|kind| marked_item(&user, *kind)).unzip();
+    let server = server_with(&kat, 1, sync_with(&kat, &items)).await;
+    let dir = app_dir("redact-types");
+    let key = login(&dir, &server);
+    let file_key = base64::engine::general_purpose::STANDARD.encode(attachment_key().to_bytes());
+
+    let assert_clean = |args: &[&str], out: &Output| {
+        for text in [&out.stdout, &out.stderr] {
+            let text = String::from_utf8_lossy(text);
+            assert!(!text.contains("marker-"), "{args:?}: {text}");
+            assert!(!text.contains(&file_key), "{args:?}: {text}");
+        }
+    };
+    let list = ["list", "items"];
+    let listed = ow_redacted(&dir, &key, &list);
+    assert_clean(&list, &listed);
+    assert_eq!(json_out(&listed).as_array().unwrap().len(), TYPES.len());
+    let listed_plain = ok(&ow(&dir, Some(&key), &list));
+
+    for (kind, markers) in TYPES.iter().zip(&printed) {
+        let id = type_id(*kind);
+        // The markers are there to be found: they print without `--redact`.
+        let plain = ok(&ow(&dir, Some(&key), &["get", "item", &id]));
+        for marker in markers {
+            assert!(plain.contains(marker), "{marker}");
+            assert!(listed_plain.contains(marker), "{marker}");
+        }
+        assert!(plain.contains(&file_key));
+
+        let got = ow_redacted(&dir, &key, &["get", "item", &id]);
+        assert_clean(&["get", "item", &id], &got);
+        let got = json_out(&got);
+        assert_eq!(got["type"], *kind);
+        assert_eq!(got["name"], format!("Item {kind}"));
+        assert_eq!(got["fields"][1]["name"], "Hidden");
+        assert_eq!(got["attachments"][0]["fileName"], "file.txt");
+        for object in ["password", "totp", "notes", "username", "uri"] {
+            let args = ["get", object, &id];
+            assert_clean(&args, &ow_redacted(&dir, &key, &args));
+        }
+
+        // `edit` prints the item too, here with nothing to change. It takes
+        // only logins.
+        if *kind != 1 {
+            continue;
+        }
+        let patch = json!({ "type": kind }).to_string();
+        let encoded = ok(&ow_stdin(&dir, &key, &["encode"], patch.as_bytes()));
+        let args = ["edit", "item", &id];
+        let edited = ow_redacted_patch(&dir, &key, &args, encoded.as_bytes());
+        assert_clean(&args, &edited);
+        assert_eq!(json_out(&edited), got);
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// [`ow_redacted`] with a partial item on stdin.
+fn ow_redacted_patch(dir: &Path, session: &str, args: &[&str], input: &[u8]) -> Output {
+    use std::io::Write as _;
+    let mut child = ow_cmd(dir)
+        .args(args)
+        .env("BW_SESSION", session)
+        .env("OW_REDACT", "1")
+        .env("OW_PATCH_INPUT", "1")
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    child.stdin.take().unwrap().write_all(input).unwrap();
+    child.wait_with_output().unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn redact_cuts_one_time_links_to_the_host() {
+    const CODE: &str = "0net1me-c0de";
+    let links = [
+        // The code in the query, in the path and in the fragment.
+        (
+            format!("https://link-user:link-pass@example.com/password-reset?code={CODE}"),
+            Some("https://example.com"),
+        ),
+        (
+            format!("https://link-user:link-pass@example.com:8443/password-reset/{CODE}"),
+            Some("https://example.com:8443"),
+        ),
+        (
+            format!("http://link-user:link-pass@example.com/password-reset#{CODE}"),
+            Some("http://example.com"),
+        ),
+        // Not http or https.
+        (
+            format!("app://example.com/password-reset?code={CODE}"),
+            None,
+        ),
+        (format!("app://example.com/password-reset/{CODE}"), None),
+        (format!("app://example.com/password-reset#{CODE}"), None),
+        (format!("example.com/password-reset?code={CODE}"), None),
+    ];
+    let kat = kat();
+    let user = user_key(&kat);
+    let encrypt = |text: &str| {
+        EncString::encrypt(&user, text.as_bytes())
+            .unwrap()
+            .to_string()
+    };
+    let items: Vec<Value> = links
+        .iter()
+        .enumerate()
+        .map(|(index, (link, _))| {
+            json!({
+                "id": uri_id(index), "organizationId": null, "type": 1, "name": encrypt("Link"),
+                "login": { "uris": [{ "uri": encrypt(link) }] }, "revisionDate": REV,
+            })
+        })
+        .collect();
+    let server = server_with(&kat, 1, sync_with(&kat, &items)).await;
+    let dir = app_dir("redact-links");
+    let key = login(&dir, &server);
+    let run = |args: &[&str]| {
+        let out = ow_redacted(&dir, &key, args);
+        for text in [&out.stdout, &out.stderr] {
+            let text = String::from_utf8_lossy(text);
+            for part in [CODE, "link-user", "link-pass", "password-reset"] {
+                assert!(!text.contains(part), "{args:?}: {text}");
+            }
+        }
+        out
+    };
+
+    let listed = json_out(&run(&["list", "items"]));
+    for (index, (link, printed)) in links.iter().enumerate() {
+        let id = uri_id(index);
+        let got = json_out(&run(&["get", "item", &id]));
+        assert_eq!(got["login"]["uris"][0]["uri"], json!(printed), "{link}");
+        assert_eq!(listed[index], got, "{link}");
+        let value = run(&["get", "uri", &id]);
+        if let Some(printed) = printed {
+            assert_eq!(ok(&value), *printed, "{link}");
+        } else {
+            assert_eq!(value.status.code(), Some(1), "{link}");
+            assert_eq!(value.stdout, b"", "{link}");
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
 }

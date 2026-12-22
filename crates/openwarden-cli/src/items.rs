@@ -8,6 +8,7 @@ use openwarden::{EncString, ExposeSecret as _, SecretString, SymmetricKey};
 use serde::{Serialize, Serializer};
 
 use crate::error::{CliError, Result};
+use crate::redact;
 use crate::wire::{Cipher, EncValue, Folder, SyncResponse};
 
 /// A decrypted value, written into the JSON output (and nowhere else).
@@ -62,31 +63,68 @@ pub struct ItemOut<'a> {
 
 impl ItemOut<'_> {
     /// Drops the secrets (`--redact`): notes, the login's password and TOTP
-    /// seed, password history, field values, and every card, identity and
-    /// SSH key value (their keys stay, as nulls). Names, usernames, URIs,
-    /// ids and dates stay.
+    /// seed, password history, field values, attachment keys and links, and
+    /// every card, identity and SSH key value (their keys stay, as nulls).
+    /// URIs keep what [`redact::uri`] leaves. Item, field and file names,
+    /// usernames, ids, sizes and dates stay as stored.
+    ///
+    /// Every struct is destructured in full, without `..`: a new field
+    /// doesn't compile until it is dropped or kept here.
     pub fn redact(&mut self) {
-        self.notes = None;
-        if let Some(attachments) = &mut self.attachments {
-            for attachment in attachments {
-                attachment.key = None;
-            }
+        let Self {
+            attachments,
+            password_history,
+            revision_date: _,
+            creation_date: _,
+            deleted_date: _,
+            object: _,
+            id: _,
+            organization_id: _,
+            folder_id: _,
+            kind: _,
+            reprompt: _,
+            name: _,
+            notes,
+            favorite: _,
+            login,
+            secure_note,
+            card,
+            identity,
+            ssh_key,
+            fields,
+            collection_ids: _,
+        } = self;
+        *password_history = None;
+        *notes = None;
+        for attachment in attachments.iter_mut().flatten() {
+            let AttachmentOut {
+                id: _,
+                file_name: _,
+                key,
+                size: _,
+                url,
+            } = attachment;
+            *key = None;
+            // The link can carry a token that opens the file.
+            *url = None;
         }
-        self.password_history = None;
-        if let Some(login) = &mut self.login {
-            login.password = None;
-            login.totp = None;
+        if let Some(login) = login {
+            login.redact();
         }
-        for map in [&mut self.card, &mut self.identity, &mut self.ssh_key]
-            .into_iter()
-            .flatten()
-        {
+        if let Some(SecureNoteOut { kind: _ }) = secure_note {}
+        for map in [card, identity, ssh_key].into_iter().flatten() {
             for value in map.values_mut() {
                 *value = None;
             }
         }
-        for field in &mut self.fields {
-            field.value = None;
+        for field in fields {
+            let FieldOut {
+                name: _,
+                value,
+                kind: _,
+                linked_id: _,
+            } = field;
+            *value = None;
         }
     }
 }
@@ -101,6 +139,28 @@ pub struct LoginOut<'a> {
     pub password: Option<Plain>,
     pub totp: Option<Plain>,
     pub password_revision_date: Option<&'a str>,
+}
+
+impl LoginOut<'_> {
+    fn redact(&mut self) {
+        let Self {
+            fido2_credentials: [],
+            uris,
+            username: _,
+            password,
+            totp,
+            password_revision_date: _,
+        } = self;
+        *password = None;
+        *totp = None;
+        for entry in uris {
+            let UriOut { match_type: _, uri } = entry;
+            *uri = uri
+                .take()
+                .and_then(|Plain(stored)| redact::uri(&stored))
+                .map(Plain);
+        }
+    }
 }
 
 /// A login URI.
