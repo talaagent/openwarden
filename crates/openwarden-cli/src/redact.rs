@@ -10,7 +10,8 @@ use url::{Host, Url};
 /// An `http` or `https` URL keeps its scheme, host and port (a scheme's
 /// default port is left out). Userinfo, path, query and fragment are
 /// dropped. Anything else is withheld: other schemes, a host without a
-/// scheme, a regular expression, text that isn't a URL.
+/// scheme, a regular expression, text that isn't a URL, and a URL whose
+/// userinfo may hold an unescaped `/`, `?` or `#`.
 pub fn uri(stored: &SecretString) -> Option<SecretString> {
     let text = stored.expose_secret().trim();
     // The parser is lenient: it reads `\` as `/`, skips tabs and newlines,
@@ -24,6 +25,15 @@ pub fn uri(stored: &SecretString) -> Option<SecretString> {
         .iter()
         .any(|name| scheme.eq_ignore_ascii_case(name));
     if !web || rest.starts_with('/') {
+        return None;
+    }
+    // Userinfo ends at an `@`, but the parser ends the host at the first of
+    // these. With a `:` before it and an `@` after it, the "host and port"
+    // may be a username and the start of a password.
+    if let Some((authority, tail)) = rest.split_once(['/', '?', '#'])
+        && authority.contains(':')
+        && tail.contains('@')
+    {
         return None;
     }
     let url = Url::parse(text).ok()?;
@@ -76,6 +86,18 @@ mod tests {
                 Some("https://example.com"),
             ),
             (" https://example.com/?x ", Some("https://example.com")),
+            ("https://example.com/@name", Some("https://example.com")),
+            (
+                "https://example.com/?mail=a@example.org",
+                Some("https://example.com"),
+            ),
+            // Userinfo with an unescaped delimiter, or a port and a later
+            // `@`, which looks the same.
+            ("https://alice:1234/x@example.com", None),
+            ("https://alice:1234?x@example.com", None),
+            ("https://alice:1234#x@example.com", None),
+            ("https://alice:/x@example.com", None),
+            ("https://example.com:8443/@name", None),
             // Other schemes.
             ("androidapp://com.example.app", None),
             ("iosapp://com.example.app", None),

@@ -492,14 +492,18 @@ fn contains(haystack: Option<&SecretString>, needle: &str) -> bool {
 
 impl Summary {
     /// `bw`'s basic search: the name, the username or a URI contains the
-    /// text (case-insensitively).
-    pub fn matches(&self, needle_lower: &str) -> bool {
+    /// text (case-insensitively). With `redact`, a URI is only what
+    /// [`redact::uri`] prints of it, and a withheld one never matches.
+    pub fn matches(&self, needle_lower: &str, redact: bool) -> bool {
         contains(self.name.as_ref(), needle_lower)
             || contains(self.username.as_ref(), needle_lower)
-            || self
-                .uris
-                .iter()
-                .any(|uri| contains(Some(uri), needle_lower))
+            || self.uris.iter().any(|uri| {
+                if redact {
+                    contains(redact::uri(uri).as_ref(), needle_lower)
+                } else {
+                    contains(Some(uri), needle_lower)
+                }
+            })
     }
 }
 
@@ -512,11 +516,13 @@ pub fn readable(sync: &SyncResponse) -> (Vec<&Cipher>, usize) {
 }
 
 /// The items passing `filter` (the search decrypts names, usernames and
-/// URIs). Items that don't decrypt are left out and their ids returned.
+/// URIs; with `redact`, only what is printed of a URI). Items that don't
+/// decrypt are left out and their ids returned.
 pub fn select<'a>(
     dec: &Decryptor<'_>,
     items: &[&'a Cipher],
     filter: &Filter,
+    redact: bool,
 ) -> (Vec<&'a Cipher>, Vec<String>) {
     let needle = filter.search.as_deref().map(str::to_lowercase);
     let mut failed = Vec::new();
@@ -545,7 +551,7 @@ pub fn select<'a>(
             None | Some("") => true,
             Some(needle) => {
                 if let Ok(summary) = dec.summary(cipher) {
-                    cipher.id == needle || summary.matches(needle)
+                    cipher.id == needle || summary.matches(needle, redact)
                 } else {
                     failed.push(cipher.id.clone());
                     false
@@ -557,8 +563,13 @@ pub fn select<'a>(
 }
 
 /// `bw get`'s lookup: an exact id, else the one item the search finds
-/// (trash left out).
-pub fn find_one<'a>(dec: &Decryptor<'_>, items: &[&'a Cipher], query: &str) -> Result<&'a Cipher> {
+/// (trash left out). `redact` is [`select`]'s.
+pub fn find_one<'a>(
+    dec: &Decryptor<'_>,
+    items: &[&'a Cipher],
+    query: &str,
+    redact: bool,
+) -> Result<&'a Cipher> {
     if let Some(cipher) = items
         .iter()
         .find(|cipher| cipher.id.eq_ignore_ascii_case(query))
@@ -569,7 +580,7 @@ pub fn find_one<'a>(dec: &Decryptor<'_>, items: &[&'a Cipher], query: &str) -> R
         search: Some(query.to_owned()),
         ..Filter::default()
     };
-    let (found, _) = select(dec, items, &filter);
+    let (found, _) = select(dec, items, &filter, redact);
     match found.as_slice() {
         [] => Err(CliError::NotFound),
         [one] => Ok(one),

@@ -81,7 +81,9 @@ a note on stderr.
   - an `http` or `https` URI is cut to its scheme, host and port: no
     userinfo, path, query or fragment. Any other URI is null: another
     scheme (`otpauth:`, `data:`, `androidapp:`), a host without a scheme, a
-    regular expression that isn't a web address, other text;
+    regular expression that isn't a web address, other text. So is one with
+    a `:` before its first `/`, `?` or `#` and an `@` after it, which may be
+    a malformed username and password;
   - **these still print as stored: item, folder, custom field and
     attachment file names, and usernames.** So do URI match types, ids,
     dates, item and field types, the favorite and reprompt flags, and
@@ -89,8 +91,9 @@ a note on stderr.
 
   `get uri` prints the first URI that isn't withheld, cut the same way, and
   fails if there is none. `get password`, `get totp` and `get notes` are
-  refused. `get username` and `list folders` are unchanged. `--search` still
-  matches the whole stored URI, including the parts that aren't printed.
+  refused. `get username` and `list folders` are unchanged. `list items
+  --search` and `get` by text match only what is printed: names, usernames
+  and the cut URIs. A withheld URI never matches.
   `edit` refuses a URI list with a cut or null URI in it, because the stored
   URI would be lost.
 - `get password` and the other single values print with no trailing

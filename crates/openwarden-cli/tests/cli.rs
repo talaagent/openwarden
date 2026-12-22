@@ -1046,6 +1046,122 @@ async fn redact_prints_no_secret_of_any_item_type() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn redacted_search_matches_only_what_is_printed() {
+    const LINK: &str =
+        "https://find-user:find-pass@example.com/find-path?code=find-query#find-fragment";
+    const NOTHING: &str = "matches-nothing";
+    let kat = kat();
+    let user = user_key(&kat);
+    let encrypt = |text: &str| {
+        EncString::encrypt(&user, text.as_bytes())
+            .unwrap()
+            .to_string()
+    };
+    let items: Vec<Value> = [
+        ("Reset link", "alice", LINK),
+        ("Withheld", "carol", "app://find-both.example/find-withheld"),
+        ("Named find-both", "bob", "https://other.example/"),
+        (
+            "Malformed",
+            "dave",
+            "https://find-malformed:1234/x@example.com",
+        ),
+    ]
+    .iter()
+    .enumerate()
+    .map(|(index, (name, username, uri))| {
+        json!({
+            "id": uri_id(index), "organizationId": null, "type": 1, "name": encrypt(name),
+            "login": { "username": encrypt(username), "uris": [{ "uri": encrypt(uri) }] },
+            "revisionDate": REV,
+        })
+    })
+    .collect();
+    let server = server_with(&kat, 1, sync_with(&kat, &items)).await;
+    let dir = app_dir("redact-search");
+    let key = login(&dir, &server);
+    let ids = |out: &Output| -> Vec<String> {
+        json_out(out)
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|item| item["id"].as_str().unwrap().to_owned())
+            .collect()
+    };
+    let search = |text: &str| {
+        ids(&ow_redacted(
+            &dir,
+            &key,
+            &["list", "items", "--search", text],
+        ))
+    };
+    let search_plain =
+        |text: &str| ids(&ow(&dir, Some(&key), &["list", "items", "--search", text]));
+
+    // Text that is stored but not printed: the same result as text that is
+    // in no item, from every command that searches.
+    for (index, hidden) in [
+        (0, "find-path"),
+        (0, "find-query"),
+        (0, "find-fragment"),
+        (0, "find-user"),
+        (0, "find-pass"),
+        (0, "FIND-PATH"),
+        (0, "@example.com"),
+        (0, "https://example.com/"),
+        (0, "example.com/f"),
+        (1, "find-withheld"),
+        (1, "app://"),
+        (3, "find-malformed"),
+        (3, "1234"),
+    ] {
+        // The one text here that no stored URI has as such.
+        if hidden != "https://example.com/" {
+            assert!(search_plain(hidden).contains(&uri_id(index)), "{hidden}");
+        }
+        assert_eq!(search(hidden), [""; 0], "{hidden}");
+        for object in ["item", "username", "uri", "password", "totp", "notes"] {
+            let got = ow_redacted(&dir, &key, &["get", object, hidden]);
+            assert_eq!(got.status.code(), Some(1), "{object} {hidden}");
+            assert_eq!(got, ow_redacted(&dir, &key, &["get", object, NOTHING]));
+            assert!(String::from_utf8_lossy(&got.stderr).contains("not found"));
+        }
+    }
+
+    // What is printed is still found.
+    for text in ["example.com", "HTTPS://Example.com", "reset", "alice"] {
+        assert_eq!(search(text), [uri_id(0)], "{text}");
+        let got = ow_redacted(&dir, &key, &["get", "username", text]);
+        assert_eq!(ok(&got), "alice", "{text}");
+        let got = ow_redacted(&dir, &key, &["get", "uri", text]);
+        assert_eq!(ok(&got), "https://example.com", "{text}");
+        let got = json_out(&ow_redacted(&dir, &key, &["get", "item", text]));
+        assert_eq!(got["id"], uri_id(0), "{text}");
+    }
+
+    // An item that matches only in a withheld URI doesn't make another
+    // one's match ambiguous.
+    assert_eq!(search("find-both"), [uri_id(2)]);
+    let got = ow_redacted(&dir, &key, &["get", "username", "find-both"]);
+    assert_eq!(ok(&got), "bob");
+
+    // Without `--redact`, the whole stored URI matches.
+    assert_eq!(search_plain("find-both"), [uri_id(1), uri_id(2)]);
+    let both = ow(&dir, Some(&key), &["get", "username", "find-both"]);
+    assert_eq!(both.status.code(), Some(1));
+    let err = String::from_utf8_lossy(&both.stderr);
+    assert!(
+        err.contains(&uri_id(1)) && err.contains(&uri_id(2)),
+        "{err}"
+    );
+    for text in ["find-path", "find-query", "find-fragment", "find-pass"] {
+        let got = ow(&dir, Some(&key), &["get", "uri", text]);
+        assert_eq!(ok(&got), LINK, "{text}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// [`ow_redacted`] with a partial item on stdin.
 fn ow_redacted_patch(dir: &Path, session: &str, args: &[&str], input: &[u8]) -> Output {
     use std::io::Write as _;

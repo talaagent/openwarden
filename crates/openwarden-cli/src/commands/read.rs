@@ -18,7 +18,7 @@ pub fn list(ctx: &Ctx, object: ListObject, filter: &Filter, common: &Common) -> 
     match object {
         ListObject::Items => {
             let (readable, skipped) = items::readable(&sync);
-            let (found, mut failed) = items::select(&dec, &readable, filter);
+            let (found, mut failed) = items::select(&dec, &readable, filter, common.redact);
             let mut out = Vec::with_capacity(found.len());
             for cipher in found {
                 match dec.item(cipher) {
@@ -92,7 +92,7 @@ pub fn print_item(
     let sync = parse_sync(&body)?;
     let dec = Decryptor::with_sync(&keys.user, &sync)?;
     let (readable, _) = items::readable(&sync);
-    let cipher = items::find_one(&dec, &readable, query)?;
+    let cipher = items::find_one(&dec, &readable, query, common.redact)?;
     if common.redact
         && matches!(
             object,

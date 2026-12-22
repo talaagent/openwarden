@@ -98,10 +98,11 @@ struct Common {
     /// Leave secrets out of item JSON (passwords, TOTP seeds, notes, field
     /// values, password history, card, identity and SSH key values,
     /// attachment keys and links), cut URIs to their scheme and host (also
-    /// in `get uri`), and refuse `get password|totp|notes`. Item, folder, field and
-    /// attachment file names, and usernames, print as stored. For a caller
-    /// that may see an item's shape but not its secrets. Set OW_REDACT (to
-    /// anything) to turn it on for every command.
+    /// in `get uri`, and for searches), and refuse `get
+    /// password|totp|notes`. Item, folder, field and attachment file names,
+    /// and usernames, print as stored. For a caller that may see an item's
+    /// shape but not its secrets. Set OW_REDACT (to anything) to turn it on
+    /// for every command.
     #[bpaf(long("redact"), env("OW_REDACT"))]
     redact: bool,
     /// Never prompt (ow never does; accepted for bw compatibility).
