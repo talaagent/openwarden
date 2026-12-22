@@ -72,6 +72,30 @@ a note on stderr.
 - **Keys are zeroized.** Keys, tokens and decrypted output live in
   `secrecy`/`Zeroizing` buffers. Errors never quote the server's
   responses.
+- **`--redact` (or `OW_REDACT` set to anything) keeps an item's shape and
+  drops its secrets.** In `list items` and `get item`, and in the item that
+  `create` and `edit` print:
+  - these are null: passwords, TOTP seeds, notes, password history, custom
+    field values, every card, identity and SSH key value, and attachment
+    keys and download links. Passkeys are never printed, redacted or not;
+  - an `http` or `https` URI is cut to its scheme, host and port: no
+    userinfo, path, query or fragment. Any other URI is null: another
+    scheme (`otpauth:`, `data:`, `androidapp:`), a host without a scheme, a
+    regular expression that isn't a web address, other text. So is one with
+    a `:` before its first `/`, `?` or `#` and an `@` after it, which may be
+    a malformed username and password;
+  - **these still print as stored: item, folder, custom field and
+    attachment file names, and usernames.** So do URI match types, ids,
+    dates, item and field types, the favorite and reprompt flags, and
+    attachment sizes. Don't keep secrets in any of them.
+
+  `get uri` prints the first URI that isn't withheld, cut the same way, and
+  fails if there is none. `get password`, `get totp` and `get notes` are
+  refused. `get username` and `list folders` are unchanged. `list items
+  --search` and `get` by text match only what is printed: names, usernames
+  and the cut URIs. A withheld URI never matches.
+  `edit` refuses a URI list with a cut or null URI in it, because the stored
+  URI would be lost.
 - `get password` and the other single values print with no trailing
   newline when stdout isn't a terminal, so `$(ow get password x)` is
   exact.

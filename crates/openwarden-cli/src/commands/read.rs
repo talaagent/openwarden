@@ -18,7 +18,7 @@ pub fn list(ctx: &Ctx, object: ListObject, filter: &Filter, common: &Common) -> 
     match object {
         ListObject::Items => {
             let (readable, skipped) = items::readable(&sync);
-            let (found, mut failed) = items::select(&dec, &readable, filter);
+            let (found, mut failed) = items::select(&dec, &readable, filter, common.redact);
             let mut out = Vec::with_capacity(found.len());
             for cipher in found {
                 match dec.item(cipher) {
@@ -92,7 +92,7 @@ pub fn print_item(
     let sync = parse_sync(&body)?;
     let dec = Decryptor::with_sync(&keys.user, &sync)?;
     let (readable, _) = items::readable(&sync);
-    let cipher = items::find_one(&dec, &readable, query)?;
+    let cipher = items::find_one(&dec, &readable, query, common.redact)?;
     if common.redact
         && matches!(
             object,
@@ -104,10 +104,14 @@ pub fn print_item(
         ));
     }
     let mut item = dec.item(cipher)?;
+    let has_uri = item
+        .login
+        .as_ref()
+        .is_some_and(|login| login.uris.iter().any(|entry| entry.uri.is_some()));
+    if common.redact {
+        item.redact();
+    }
     if object == GetObject::Item {
-        if common.redact {
-            item.redact();
-        }
         return output::json(&item, common);
     }
     let login = item.login;
@@ -115,7 +119,13 @@ pub fn print_item(
         GetObject::Password => login.and_then(|login| login.password),
         GetObject::Username => login.and_then(|login| login.username),
         GetObject::Notes => item.notes,
-        GetObject::Uri => login.and_then(|login| login.uris.into_iter().find_map(|uri| uri.uri)),
+        GetObject::Uri => {
+            let printable = login.and_then(|login| login.uris.into_iter().find_map(|uri| uri.uri));
+            if printable.is_none() && has_uri {
+                return Err(CliError::Redacted("the item's URIs"));
+            }
+            printable
+        }
         GetObject::Totp => {
             let secret = login
                 .and_then(|login| login.totp)
